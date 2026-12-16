@@ -122,8 +122,9 @@ jobs:
           import sqlite3
           con = sqlite3.connect("/app/data/mealie.db")
           print(con.execute("select version_num from alembic_version").fetchall())
-          assert con.execute("select version_num from alembic_version").fetchone()[0] == "8af0ab6c0156"
+          assert con.execute("select version_num from alembic_version").fetchone()[0] == "3784ea578c51"
           con.execute("select * from ingredient_food_nutrients limit 1")
+          con.execute("select source from ingredient_food_portions limit 1")
           EOF'
           # The exit path in NASPOLYA.md: step the fork's migration down (to what stock v3.33.0
           # expects) and back up.
@@ -139,7 +140,7 @@ jobs:
           grep -q a136609cde0f current.txt
           alembic upgrade head
           alembic current | tee current.txt
-          grep -q 8af0ab6c0156 current.txt
+          grep -q 3784ea578c51 current.txt
           docker rm -f smoke
 
       - name: Push
