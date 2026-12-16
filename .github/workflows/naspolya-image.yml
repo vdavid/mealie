@@ -83,9 +83,17 @@ jobs:
           repo=ghcr.io/vdavid/mealie
           {
             echo "local=mealie-naspolya:ci"
+            echo "version=$upstream-naspolya.$GITHUB_RUN_NUMBER"
             echo "versioned=$repo:$upstream-naspolya.$GITHUB_RUN_NUMBER"
             echo "moving=$repo:$upstream-naspolya"
           } >> "$GITHUB_OUTPUT"
+
+      # What upstream's build-package.yml does: the app reports this as its version (About page,
+      # /api/app/about). Left alone, it says "develop".
+      - name: Set the app version
+        env:
+          VERSION: ${{ steps.tags.outputs.version }}
+        run: echo "__version__ = \"$VERSION\"" > mealie/__init__.py
 
       # Upstream's own Dockerfile, unchanged: it builds the frontend, the wheel, and the venv.
       - name: Build image
@@ -108,6 +116,7 @@ jobs:
             sleep 2
           done
           cat about.json
+          grep -q "\"version\":\"${{ steps.tags.outputs.version }}\"" about.json
           docker logs smoke 2>&1 | tail -40
           docker exec smoke sh -c 'python - <<EOF
           import sqlite3
