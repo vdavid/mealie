@@ -33,8 +33,12 @@ jobs:
         with:
           tools: python uv
 
+      # python-ldap builds from source and needs the LDAP and SASL headers (as in test-backend.yml).
       - name: Install dependencies
-        run: uv sync --group dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsasl2-dev libldap2-dev libssl-dev
+          uv sync --group dev
 
       # The fork's patches, the migration chain, and every test that touches foods (the patch
       # changes the food model and its routes).
