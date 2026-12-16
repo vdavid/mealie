@@ -1,0 +1,148 @@
+# naspolya: builds and pushes the image David's NAS runs, ghcr.io/vdavid/mealie.
+# Branch names here (`naspolya/v*`) match none of upstream's push triggers (they all fire on
+# `mealie-next` only), so the two sets can't fire each other. See NASPOLYA.md.
+name: naspolya image
+
+on:
+  push:
+    branches: ['naspolya/v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: naspolya-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PRODUCTION: false
+      UV_FROZEN: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up tools
+        uses: ./.github/actions/setup-tools
+        with:
+          tools: python uv
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      # The fork's patches, the migration chain, and every test that touches foods (the patch
+      # changes the food model and its routes).
+      - name: Fork tests
+        run: |
+          uv run pytest \
+            tests/unit_tests/test_alembic.py \
+            tests/unit_tests/services_tests/test_fdc_service.py \
+            tests/integration_tests/user_recipe_tests/test_recipe_nutrition.py \
+            tests/integration_tests/test_route_permissions.py \
+            tests/integration_tests/test_openapi.py \
+            $(grep -rl -i foods tests --include='*.py')
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Work out tags
+        id: tags
+        run: |
+          # The branch name carries the upstream tag: naspolya/v3.33.0 → v3.33.0.
+          upstream="${GITHUB_REF_NAME#naspolya/}"
+          if [[ ! "$upstream" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::run this on a naspolya/v<x.y.z> branch, not $GITHUB_REF_NAME"
+            exit 1
+          fi
+          # pyproject's version must match, or the app reports the wrong release.
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -1)"
+          if [[ "v$version" != "$upstream" ]]; then
+            echo "::error::branch says $upstream, pyproject.toml says $version"
+            exit 1
+          fi
+          repo=ghcr.io/vdavid/mealie
+          {
+            echo "local=mealie-naspolya:ci"
+            echo "versioned=$repo:$upstream-naspolya.$GITHUB_RUN_NUMBER"
+            echo "moving=$repo:$upstream-naspolya"
+          } >> "$GITHUB_OUTPUT"
+
+      # Upstream's own Dockerfile, unchanged: it builds the frontend, the wheel, and the venv.
+      - name: Build image
+        env:
+          LOCAL: ${{ steps.tags.outputs.local }}
+        run: |
+          docker build --platform linux/amd64 -f docker/Dockerfile \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            -t "$LOCAL" .
+
+      # Boots the image on an empty SQLite database: every migration (the fork's included) runs,
+      # and the about endpoint answers.
+      - name: Smoke test
+        env:
+          LOCAL: ${{ steps.tags.outputs.local }}
+        run: |
+          docker run -d --name smoke -p 127.0.0.1:19000:9000 "$LOCAL"
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:19000/api/app/about > about.json; then break; fi
+            sleep 2
+          done
+          cat about.json
+          docker logs smoke 2>&1 | tail -40
+          docker exec smoke sh -c 'python - <<EOF
+          import sqlite3
+          con = sqlite3.connect("/app/data/mealie.db")
+          print(con.execute("select version_num from alembic_version").fetchall())
+          assert con.execute("select version_num from alembic_version").fetchone()[0] == "8af0ab6c0156"
+          con.execute("select * from ingredient_food_nutrients limit 1")
+          EOF'
+          # The exit path in NASPOLYA.md: step the fork's migration down (to what stock v3.33.0
+          # expects) and back up.
+          alembic() {
+            docker exec smoke python -c 'import os, sys, mealie
+          from alembic import command
+          from alembic.config import Config
+          cfg = Config(os.path.join(os.path.dirname(mealie.__file__), "alembic", "alembic.ini"))
+          getattr(command, sys.argv[1])(cfg, *sys.argv[2:])' "$@"
+          }
+          alembic downgrade a136609cde0f
+          alembic current | tee current.txt
+          grep -q a136609cde0f current.txt
+          alembic upgrade head
+          alembic current | tee current.txt
+          grep -q 8af0ab6c0156 current.txt
+          docker rm -f smoke
+
+      - name: Push
+        env:
+          LOCAL: ${{ steps.tags.outputs.local }}
+          VERSIONED: ${{ steps.tags.outputs.versioned }}
+          MOVING: ${{ steps.tags.outputs.moving }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "$LOCAL" "$VERSIONED"
+          docker tag "$LOCAL" "$MOVING"
+          docker push "$VERSIONED"
+          docker push "$MOVING"
+          {
+            echo "### Pushed"
+            echo "- \`$VERSIONED\`"
+            echo "- \`$MOVING\`"
+          } >> "$GITHUB_STEP_SUMMARY"
